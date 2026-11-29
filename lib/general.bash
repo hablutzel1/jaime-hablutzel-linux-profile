@@ -15,7 +15,7 @@ jh_update_profile() {
 }
 
 # Start the detached "ai" session if there is none, as an SSH login does.
-jh_tmux_start_ai() {
+__jh_tmux_start_ai() {
   tmux has-session -t =ai 2> /dev/null || tmux new-session -d -s ai -n ai -c "$HOME"
 }
 
@@ -25,7 +25,7 @@ jh_tmux_attach() {
   if [ -n "$TMUX" ]; then
     return 0
   fi
-  jh_tmux_start_ai || return
+  __jh_tmux_start_ai || return
   tmux new-session -A -s human
 }
 
@@ -36,7 +36,7 @@ jh_tmux_reset() {
   # Survive the hangup kill-server sends to the panes when run from inside tmux.
   trap '' HUP
   tmux kill-server 2> /dev/null
-  jh_tmux_start_ai || return
+  __jh_tmux_start_ai || return
   jh_tmux_attach
 }
 
