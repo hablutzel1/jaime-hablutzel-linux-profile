@@ -14,17 +14,30 @@ jh_update_profile() {
   git -C ~/.jaime-hablutzel-linux-profile pull --ff-only && echo "Open a new terminal to load the changes."
 }
 
+# Start the detached "ai" session if there is none, as an SSH login does.
+jh_tmux_start_ai() {
+  tmux has-session -t =ai 2> /dev/null || tmux new-session -d -s ai -n ai -c "$HOME"
+}
+
+# Attach the "human" session as an SSH login does, starting the sessions that are missing, e.g. to
+# return to it after detaching. Does nothing inside tmux.
+jh_tmux_attach() {
+  if [ -n "$TMUX" ]; then
+    return 0
+  fi
+  jh_tmux_start_ai || return
+  tmux new-session -A -s human
+}
+
 # Kill my tmux server and all its sessions, e.g. to drop settings no longer in ~/.tmux.conf, then
-# start the "ai" session again, detached, as an SSH login does. Run from inside tmux, it ends the
-# current pane too; outside tmux, it then attaches the "human" session.
+# start the "ai" session again. Run from inside tmux, it ends the current pane too; outside tmux, it
+# then attaches the "human" session.
 jh_tmux_reset() {
   # Survive the hangup kill-server sends to the panes when run from inside tmux.
   trap '' HUP
   tmux kill-server 2> /dev/null
-  tmux new-session -d -s ai -n ai -c "$HOME" || return
-  if [ -z "$TMUX" ]; then
-    tmux new-session -A -s human
-  fi
+  jh_tmux_start_ai || return
+  jh_tmux_attach
 }
 
 jh_mine () {
