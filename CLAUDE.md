@@ -32,6 +32,8 @@ host within minutes.
 - A command that must change the current shell (`cd`, variables, history, aliases) goes in
   `jhlp_aliases`, in POSIX sh, or in `jhlp_bashrc` when it needs bash, e.g. `jh_super`.
 - An alias that would need arguments in the middle (`$1`) is a function in `lib/*.bash` instead.
+- A private function in `lib/*.bash`, one only other functions call, is named with the `__jh_` prefix, e.g.
+  `__jh_tmux_start_ai`, and gets no symlink in `bin/`.
 - Code that runs at shell startup, not on demand, goes in `jhlp_init`.
 
 ## Commit every change, push only after I confirm
