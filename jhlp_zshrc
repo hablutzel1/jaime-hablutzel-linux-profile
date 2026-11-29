@@ -1,5 +1,5 @@
 # Managed by jaime-hablutzel-linux-profile and sourced from ~/.zshrc.
-# TODO gradually port the rest of the Bash configuration: prompt and window title, infinite history, multiplexer autostart.
+# TODO gradually port the rest of the Bash configuration: prompt and window title, infinite history, tmux autostart for SSH logins.
 
 case ":$PATH:" in
   *":$HOME/.jaime-hablutzel-linux-profile/bin:"*) ;;

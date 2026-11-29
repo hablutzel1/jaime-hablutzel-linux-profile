@@ -217,17 +217,17 @@ if is_bash; then
   append_profile_file 'export LESSCHARSET' 'export LESSCHARSET=utf-8'
 fi
 
-if is_interactive && ! is_minimal && [ -z "$JHLP_NO_MULTIPLEXER" ] && ( ! command -v tmux >/dev/null 2>&1 || ! command -v screen >/dev/null 2>&1 ); then
-  echo "Do you want to set up a multiplexer (tmux or screen)? (y/n)"
+if is_interactive && ! is_minimal && [ "$JHLP_FORCE_NO_TMUX" != 1 ] && ! command -v tmux >/dev/null 2>&1; then
+  echo "Do you want to install tmux? (y/n)"
   read -r reply
   echo
   case $reply in
     [Yy])
       if [ "$os" = Linux ]; then
         if command -v apt >/dev/null 2>&1; then
-          sudo apt install -qqq -y tmux screen
+          sudo apt install -qqq -y tmux
         elif command -v dnf >/dev/null 2>&1; then
-          sudo dnf -y install tmux screen
+          sudo dnf -y install tmux
         fi
       elif [ "$os" = Darwin ]; then
         if command -v brew >/dev/null 2>&1; then
@@ -235,17 +235,16 @@ if is_interactive && ! is_minimal && [ -z "$JHLP_NO_MULTIPLEXER" ] && ( ! comman
         fi
       fi
       ;;
-    *)
-      export JHLP_NO_MULTIPLEXER=1
-      if is_bash; then
-        append_profile_file 'export JHLP_NO_MULTIPLEXER' 'export JHLP_NO_MULTIPLEXER=1'
-      else
-        append_zprofile 'export JHLP_NO_MULTIPLEXER' 'export JHLP_NO_MULTIPLEXER=1'
-      fi
-      ;;
   esac
 fi
-# Multiplexers setup: Starting tmux or screen automatically on login
+# Removing remnants of screen support and of JHLP_NO_MULTIPLEXER, which JHLP_FORCE_NO_TMUX does not replace:
+# it is set by hand, only where tmux is unwanted even for SSH logins.
+remove_all_matches 'JHLP_NO_MULTIPLEXER'
+remove_matching_line ~/.zprofile 'JHLP_NO_MULTIPLEXER'
+remove_all_matches 'JHLP_PREFER_SCREEN'
+remove_matching_line ~/.zprofile 'JHLP_PREFER_SCREEN'
+remove_all_matches 'screen -R'
+# tmux starts automatically for SSH logins only, never for local terminals, unless JHLP_FORCE_NO_TMUX=1.
 # SSH logins also start a detached "ai" session if there is none, for agent commands to run in.
 # Until an agent first uses it, it holds a plain shell, which the agent then replaces.
 cp $DIR/.tmux.conf ~/.tmux.conf
@@ -255,18 +254,13 @@ if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
   tmux source-file ~/.tmux.conf
 fi
 if is_bash; then
-  append_profile_file 'tmux new-session' 'if [ -z "$JHLP_PREFER_SCREEN" ] && [ -z "$JHLP_NO_MULTIPLEXER" ] && { [ -z "$STY" ] && [ -z "$TMUX" ]; }; then [ -n "$SSH_CONNECTION" ] && { tmux has-session -t =ai 2>/dev/null || tmux new-session -d -s ai -n ai -c "$HOME"; }; tmux new-session -A -s human; fi'
+  append_profile_file 'tmux new-session' 'if [ "$JHLP_FORCE_NO_TMUX" != 1 ] && [ -n "$SSH_CONNECTION" ] && [ -z "$TMUX" ] && command -v tmux >/dev/null 2>&1; then tmux has-session -t =ai 2>/dev/null || tmux new-session -d -s ai -n ai -c "$HOME"; tmux new-session -A -s human; fi'
 fi
 # Renaming the login session from its former name, so that a running one is reattached instead of a new one started.
 if command -v tmux >/dev/null 2>&1 && tmux has-session -t =main 2>/dev/null && ! tmux has-session -t =human 2>/dev/null; then
   tmux rename-session -t =main human
 fi
-# TODO try to include a custom ~/.jhlp_screenrc from the main ~/.screenrc instead of overwriting
-# TODO maybe indicate/warn if this file was "updated" or "overwritten"
-cp $DIR/.screenrc ~/.screenrc
 if is_bash; then
-  append_profile_file 'screen -R' 'if [ -n "$JHLP_PREFER_SCREEN" ] && [ -z "$JHLP_NO_MULTIPLEXER" ] && { [ -z "$STY" ] && [ -z "$TMUX" ]; }; then screen -R; fi'
-
   # Removing remnants of: Close Bash sessions after $BASH_IDLE_SESSION_TIMEOUT seconds of inactivity.
   remove_all_matches '^BASH_IDLE_SESSION_TIMEOUT='
   remove_all_matches 'unset TMOUT'

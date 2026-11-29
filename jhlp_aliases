@@ -50,9 +50,3 @@ alias jh_ec="etckeeper commit "
 alias jh_ect="etckeeper commit \"UNREVIEWED: Quick commit.\""
 alias jh_etckeeper-pre-commit-disable="sudo mv /etc/.git/hooks/pre-commit /etc/.git/hooks/pre-commit.disabled"
 alias jh_etckeeper-pre-commit-enable="sudo mv /etc/.git/hooks/pre-commit.disabled /etc/.git/hooks/pre-commit"
-
-###########################
-# screen related
-##########################
-alias jh_sls="screen -ls"
-alias jh_srd="screen -rd"
