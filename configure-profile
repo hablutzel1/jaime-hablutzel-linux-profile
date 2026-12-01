@@ -316,20 +316,24 @@ fi
 ####
 # Git configuration
 ####
-git config --global user.name "Jaime Hablutzel"
-# Asked only on the first run, so an email set by hand on a host is kept. Without a terminal, the
-# default is set without asking.
-if [ -z "$(git config --global user.email)" ]; then
-  git_email="hablutzel1@gmail.com"
-  if is_interactive; then
-    printf 'Git email for this host [%s]: ' "$git_email"
-    read -r reply
-    [ -n "$reply" ] && git_email=$reply
+if command -v git >/dev/null 2>&1; then
+  git config --global user.name "Jaime Hablutzel"
+  # Asked only on the first run, so an email set by hand on a host is kept. Without a terminal, the
+  # default is set without asking.
+  if [ -z "$(git config --global user.email)" ]; then
+    git_email="hablutzel1@gmail.com"
+    if is_interactive; then
+      printf 'Git email for this host [%s]: ' "$git_email"
+      read -r reply
+      [ -n "$reply" ] && git_email=$reply
+    fi
+    git config --global user.email "$git_email"
   fi
-  git config --global user.email "$git_email"
+  # Recommended value for Unix like systems.
+  git config --global core.autocrlf input
+else
+  echo "Git is not installed. Run this script again after installing it, to configure it."
 fi
-# Recommended value for Unix like systems.
-git config --global core.autocrlf input
 
 git_global_ignore() {
   ignore_file="$HOME/.config/git/ignore"
@@ -350,7 +354,10 @@ git_global_ignore "*.iml"
 
 # TODO maybe link the full 'hooks' directory instead of each hook.
 # Git hook to execute this script automatically when pulling changes.
-ln -sf ../../git_hooks/post-merge $DIR/.git/hooks/post-merge
+# Linked even without Git, ready in case it is later installed. A copy that is not a clone has no hooks.
+if [ -d "$DIR/.git/hooks" ]; then
+  ln -sf ../../git_hooks/post-merge "$DIR/.git/hooks/post-merge"
+fi
 
 ####
 # User crontab configuration
@@ -416,6 +423,11 @@ remove_all_matches '\.bash_aliases_jh'
 
 # The commit just applied, for interactive shells to tell they are outdated (see jhlp_init).
 # Through a temporary file, so a prompt never reads it half written.
-git -C "$DIR" rev-parse HEAD > ~/.jhlp_applied_commit.tmp && mv ~/.jhlp_applied_commit.tmp ~/.jhlp_applied_commit
+# Unknown without Git or outside a clone: removed, so shells don't compare with a stale one.
+if git -C "$DIR" rev-parse HEAD > ~/.jhlp_applied_commit.tmp 2>/dev/null; then
+  mv ~/.jhlp_applied_commit.tmp ~/.jhlp_applied_commit
+else
+  rm -f ~/.jhlp_applied_commit.tmp ~/.jhlp_applied_commit
+fi
 
 echo "Jaime Hablutzel's configuration applied."

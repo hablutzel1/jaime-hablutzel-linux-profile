@@ -22,7 +22,7 @@ esac
 # in the background, at most once an hour. Hosts with the cron are left alone.
 case $- in
   *i*)
-    if [ -f ~/.jhlp_minimal ] && [ -z "$(find ~/.jhlp_last_pull -mmin -60 2>/dev/null)" ]; then
+    if [ -f ~/.jhlp_minimal ] && command -v git >/dev/null 2>&1 && [ -z "$(find ~/.jhlp_last_pull -mmin -60 2>/dev/null)" ]; then
       touch ~/.jhlp_last_pull
       (GIT_TERMINAL_PROMPT=0 git -C ~/.jaime-hablutzel-linux-profile pull -q --ff-only >/dev/null 2>&1 &)
     fi

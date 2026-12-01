@@ -11,6 +11,10 @@ jh_color() { "$@" 2>&1>&3|sed 's,.*,\x1B[31m&\x1B[0m,'>&2; } 3>&1
 
 # Pull this repository now; the post-merge hook then re-runs configure-profile.
 jh_update_profile() {
+  if ! command -v git > /dev/null 2>&1; then
+    echo "jh_update_profile: Git is not installed." >&2
+    return 1
+  fi
   git -C ~/.jaime-hablutzel-linux-profile pull --ff-only && echo "Open a new terminal to load the changes."
 }
 
