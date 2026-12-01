@@ -99,6 +99,19 @@ sudo iptables -n -v --line-numbers -L $@
 # sudo related
 ###########################
 
+# Runs sudo with the password taken from my workstation's password manager, when the SSH login here
+# keeps an askpass helper for it, marked with a "relay" link (the newest one, if there are several).
+# Otherwise it is plain sudo.
+jh_sudo() {
+  local helper
+  helper=$(ls -t "/tmp/agent-tmux-$(id -u)"/jobs/*/relay 2>/dev/null | head -1)
+  if [ -n "$helper" ]; then
+    SUDO_ASKPASS=$helper /usr/bin/sudo -A "$@"
+  else
+    /usr/bin/sudo "$@"
+  fi
+}
+
 # Prints the user a NOPASSWD grant is for: the one I logged in as, also from a root shell opened
 # with jh_super or sudo (then $USER is root and $SUDO_USER is me).
 __jh_nopasswd_user() {

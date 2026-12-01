@@ -23,6 +23,6 @@ readonly -p 2>/dev/null | grep -q ' HISTTIMEFORMAT=' || export HISTTIMEFORMAT='%
 # TODO auto log out from root sessions.
 jh_super() {
 history -a;
-/usr/bin/sudo -Es HOME=$HOME HISTCONTROL=$HISTCONTROL HISTSIZE=$HISTSIZE HISTFILESIZE=$HISTFILESIZE;
+jh_sudo -Es HOME=$HOME HISTCONTROL=$HISTCONTROL HISTSIZE=$HISTSIZE HISTFILESIZE=$HISTFILESIZE;
 history -r;
 }
