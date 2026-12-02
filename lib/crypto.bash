@@ -636,27 +636,268 @@ jh_osslcertordered() {
   echo "$after_extensions"
 }
 
-function jh_osslcheckocsp() {
-  if [ -f "$1" ]; then
-    cert_file="$1"
-  else
-    cert_file=$(mktemp)
-    local domain="$1"
-    local port="${2:-443}"
-    openssl s_client -showcerts -connect "${domain}:${port}" 2>/dev/null </dev/null | openssl x509 -outform PEM >"$cert_file"
-  fi
-  # TODO manage the case where the AIA CA Issuers is not present. Is it mandatory for the CABF?
-  local issuer_file=$(mktemp)
-  local issuer_url=$(openssl x509 -in "$cert_file" -noout -ext authorityInfoAccess | grep "CA Issuers" | awk -F 'URI:' '{print $2}')
-  curl -s -o - "$issuer_url" | openssl x509 -inform DER >"$issuer_file"
-  # TODO manage the case where the OCSP URl is not present. Ensure to display a clear error.
-  local ocsp_url=$(openssl x509 -in "$cert_file" -noout -ocsp_uri)
-  openssl ocsp -issuer "$issuer_file" -cert "$cert_file" -no_nonce -url "$ocsp_url" -resp_text
-  rm "$issuer_file"
-  # Remove the cert_file only if it was a temporary file.
-  if [ "$1" != "$cert_file" ]; then
-    rm "$cert_file"
-  fi
+###########################
+# Revocation checking
+###########################
+
+# Results of the last OCSP or CRL check, which jh_check_revocation compares:
+# the status (good, revoked or unknown) and, for a revoked certificate, its
+# revocation time and reason as OpenSSL prints them.
+__jh_revocation_status=""
+__jh_revocation_time=""
+__jh_revocation_reason=""
+
+__jh_revocation_reset() {
+    __jh_revocation_status=""
+    __jh_revocation_time=""
+    __jh_revocation_reason=""
+}
+
+# Writes to __jh_revocation_cert_file_result the certificate to check: $1 when it
+# is a file, otherwise the leaf certificate that the TLS server $1 presents on
+# port $2 (default 443), saved to a temporary file that the caller removes.
+__jh_revocation_cert_file() {
+    __jh_revocation_cert_file_result=""
+    if [ -f "$1" ]; then
+        __jh_revocation_cert_file_result="$1"
+        return 0
+    fi
+    if [ -z "$1" ]; then
+        echo "Error: give a certificate file, or a host name and optionally a port" >&2
+        return 1
+    fi
+    local temp_file
+    temp_file=$(mktemp)
+    if ! openssl s_client -connect "$1:${2:-443}" -servername "$1" </dev/null 2>/dev/null |
+        openssl x509 -outform PEM >"$temp_file" 2>/dev/null; then
+        echo "Error: could not get a certificate from $1:${2:-443}" >&2
+        rm -f "${temp_file:?}"
+        return 1
+    fi
+    __jh_revocation_cert_file_result="$temp_file"
+}
+
+# Writes to the file $2, as PEM, the issuer of the certificate in the file $1,
+# downloaded from its AIA CA Issuers URL.
+# TODO a missing AIA CA Issuers is reported as an error. Is it mandatory for the CABF?
+# TODO if the certificate doesn't have an AIA, look into other sources like the CCADB or even even invoke an agent to search in the CA repository website.
+__jh_revocation_issuer_file() {
+    local issuer_url
+    issuer_url=$(openssl x509 -in "$1" -noout -ext authorityInfoAccess 2>/dev/null | grep "CA Issuers" | head -1 | awk -F 'URI:' '{print $2}')
+    if [ -z "$issuer_url" ]; then
+        echo "Error: the certificate has no AIA CA Issuers URL, which is needed to get its issuer" >&2
+        return 1
+    fi
+    local raw_file
+    raw_file=$(mktemp)
+    local status=1
+    # Served as DER most of the time, but some CAs serve PEM.
+    if curl -sf --retry 2 -o "$raw_file" "$issuer_url"; then
+        openssl x509 -in "$raw_file" -inform DER -out "$2" 2>/dev/null ||
+            openssl x509 -in "$raw_file" -inform PEM -out "$2" 2>/dev/null
+        status=$?
+    fi
+    rm -f "${raw_file:?}"
+    if [ "$status" -ne 0 ]; then
+        echo "Error: could not download the issuer certificate from $issuer_url" >&2
+    fi
+    return "$status"
+}
+
+# Checks the certificate in the file $1 with its OCSP responder. Returns 0 when
+# good, 2 when revoked, 3 when unknown and 1 on error.
+__jh_check_ocsp_file() {
+    local cert_file="$1"
+    __jh_revocation_reset
+    local ocsp_url
+    ocsp_url=$(openssl x509 -in "$cert_file" -noout -ocsp_uri | head -1)
+    if [ -z "$ocsp_url" ]; then
+        echo "Error: the certificate has no AIA OCSP URL" >&2
+        return 1
+    fi
+    local issuer_file
+    issuer_file=$(mktemp)
+    if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
+        rm -f "${issuer_file:?}"
+        return 1
+    fi
+    echo "OCSP responder: $ocsp_url"
+    local output
+    output=$(openssl ocsp -issuer "$issuer_file" -cert "$cert_file" -no_nonce -url "$ocsp_url" -resp_text 2>&1)
+    rm -f "${issuer_file:?}"
+    echo "$output"
+
+    # The status is on the line "<cert_file>: <status>", followed by the
+    # revocation time and reason of a revoked certificate.
+    __jh_revocation_status=$(echo "$output" | awk -v p="$cert_file: " 'index($0, p) == 1 { print substr($0, length(p) + 1) }' | head -1)
+    case "$__jh_revocation_status" in
+    good)
+        return 0
+        ;;
+    revoked)
+        __jh_revocation_time=$(echo "$output" | sed -n 's/^[[:space:]]*Revocation Time: //p' | head -1)
+        __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Reason: //p' | head -1)
+        return 2
+        ;;
+    unknown)
+        return 3
+        ;;
+    *)
+        __jh_revocation_status=""
+        echo "Error: the OCSP response gives no status for the certificate" >&2
+        return 1
+        ;;
+    esac
+}
+
+# Checks the certificate in the file $1 against every CRL at an HTTP URL of its
+# CRL distribution points. Each CRL must verify with the certificate's issuer.
+# Returns 0 when good, 2 when revoked and 1 on error, including when a CRL
+# could not be checked and none lists the certificate.
+# TODO support delta CRLs (Freshest CRL extension).
+__jh_check_crls_file() {
+    local cert_file="$1"
+    __jh_revocation_reset
+    local crl_urls
+    crl_urls=$(openssl x509 -in "$cert_file" -noout -ext crlDistributionPoints 2>/dev/null | sed -n 's/^[[:space:]]*URI:\(https\{0,1\}:[^[:space:]]*\).*/\1/p')
+    if [ -z "$crl_urls" ]; then
+        echo "Error: the certificate has no CRL distribution point with an HTTP URL" >&2
+        return 1
+    fi
+    local issuer_file
+    issuer_file=$(mktemp)
+    if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
+        rm -f "${issuer_file:?}"
+        return 1
+    fi
+    local serial
+    serial=$(openssl x509 -in "$cert_file" -noout -serial | sed 's/^serial=//')
+    echo "Serial number: $serial"
+
+    local crl_file
+    crl_file=$(mktemp)
+    local url inform crl_text entry
+    local failed=false
+    for url in $crl_urls; do
+        echo "CRL: $url"
+        if ! curl -sf --retry 2 -o "$crl_file" "$url"; then
+            echo "  Error: could not download it"
+            failed=true
+            continue
+        fi
+        # Served as DER most of the time, but some CAs serve PEM.
+        inform=DER
+        openssl crl -in "$crl_file" -inform DER -noout 2>/dev/null || inform=PEM
+        if ! openssl crl -in "$crl_file" -inform "$inform" -CAfile "$issuer_file" -noout >/dev/null 2>&1; then
+            echo "  Error: it is not a CRL, or its signature does not verify with the issuer of the certificate"
+            failed=true
+            continue
+        fi
+        crl_text=$(openssl crl -in "$crl_file" -inform "$inform" -noout -text)
+        echo "$crl_text" | sed -n 's/^[[:space:]]*\(Last Update: .*\)/  \1/p; s/^[[:space:]]*\(Next Update: .*\)/  \1/p'
+        # The lines of the entry for the serial number, up to the next entry.
+        entry=$(echo "$crl_text" | awk -v s="$serial" '
+            /^[[:space:]]*Serial Number: / { if (found) exit; found = ($3 == s); next }
+            /^[[:space:]]*Signature Algorithm:/ { if (found) exit }
+            found { print }
+        ')
+        if [ -z "$entry" ]; then
+            echo "  Not listed"
+            continue
+        fi
+        __jh_revocation_status=revoked
+        __jh_revocation_time=$(echo "$entry" | sed -n 's/^[[:space:]]*Revocation Date: //p' | head -1)
+        __jh_revocation_reason=$(echo "$entry" | awk 'r { sub(/^[[:space:]]+/, ""); print; exit } /CRL Reason Code:/ { r = 1 }')
+        echo "  Revoked on $__jh_revocation_time${__jh_revocation_reason:+, reason: $__jh_revocation_reason}"
+        break
+    done
+    rm -f "${crl_file:?}" "${issuer_file:?}"
+
+    if [ "$__jh_revocation_status" = revoked ]; then
+        return 2
+    fi
+    if $failed; then
+        echo "Error: not every CRL could be checked" >&2
+        return 1
+    fi
+    __jh_revocation_status=good
+    return 0
+}
+
+# Checks the revocation status of a certificate with its OCSP responder. $1 is
+# the certificate file, or a TLS server whose certificate is checked, on port $2
+# (default 443). Returns 0 when good, 2 when revoked, 3 when unknown and 1 on
+# error.
+jh_check_ocsp() {
+    __jh_revocation_cert_file "$1" "$2" || return 1
+    local cert_file="$__jh_revocation_cert_file_result"
+    __jh_check_ocsp_file "$cert_file"
+    local status=$?
+    if [ "$cert_file" != "$1" ]; then
+        rm -f "${cert_file:?}"
+    fi
+    return "$status"
+}
+
+# Checks the revocation status of a certificate with its CRLs. Takes the same
+# arguments as jh_check_ocsp. Returns 0 when good, 2 when revoked and 1 on error.
+jh_check_crls() {
+    __jh_revocation_cert_file "$1" "$2" || return 1
+    local cert_file="$__jh_revocation_cert_file_result"
+    __jh_check_crls_file "$cert_file"
+    local status=$?
+    if [ "$cert_file" != "$1" ]; then
+        rm -f "${cert_file:?}"
+    fi
+    return "$status"
+}
+
+# Checks the revocation status of a certificate with both its OCSP responder and
+# its CRLs, then reports whether they agree on the status and, for a revoked
+# certificate, on the revocation time and reason. Takes the same arguments as
+# jh_check_ocsp. Returns 0 when they agree, and 1 when they do not or when
+# either check fails.
+jh_check_revocation() {
+    __jh_revocation_cert_file "$1" "$2" || return 1
+    local cert_file="$__jh_revocation_cert_file_result"
+
+    echo "=== OCSP"
+    __jh_check_ocsp_file "$cert_file"
+    local ocsp_status="${__jh_revocation_status:-error}"
+    local ocsp_time="$__jh_revocation_time"
+    local ocsp_reason="$__jh_revocation_reason"
+
+    echo
+    echo "=== CRLs"
+    __jh_check_crls_file "$cert_file"
+    local crl_status="${__jh_revocation_status:-error}"
+    local crl_time="$__jh_revocation_time"
+    local crl_reason="$__jh_revocation_reason"
+
+    if [ "$cert_file" != "$1" ]; then
+        rm -f "${cert_file:?}"
+    fi
+
+    echo
+    echo "=== Comparison"
+    printf '%-6s %-8s %-26s %s\n' "" "Status" "Revocation time" "Reason"
+    printf '%-6s %-8s %-26s %s\n' "OCSP" "$ocsp_status" "${ocsp_time:--}" "${ocsp_reason:--}"
+    printf '%-6s %-8s %-26s %s\n' "CRLs" "$crl_status" "${crl_time:--}" "${crl_reason:--}"
+
+    if [ "$ocsp_status" = error ] || [ "$crl_status" = error ]; then
+        echo "Cannot compare: a check failed."
+        return 1
+    fi
+    # OCSP names a reason as "keyCompromise" and a CRL as "Key Compromise".
+    local ocsp_reason_key crl_reason_key
+    ocsp_reason_key=$(echo "$ocsp_reason" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    crl_reason_key=$(echo "$crl_reason" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    if [ "$ocsp_status" = "$crl_status" ] && [ "$ocsp_time" = "$crl_time" ] && [ "$ocsp_reason_key" = "$crl_reason_key" ]; then
+        echo "OCSP and CRLs agree."
+        return 0
+    fi
+    echo "OCSP and CRLs DISAGREE."
+    return 1
 }
 
 function jh_osslreq(){
