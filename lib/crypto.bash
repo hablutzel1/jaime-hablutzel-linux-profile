@@ -163,6 +163,35 @@ __jh_get_encoding_from_file() {
     fi
 }
 
+# Writes each PEM certificate found in $1 as a separate file $2/cert-NNN.pem.
+__jh_split_pem_chain() {
+    awk -v outdir="$2" '
+        /-----BEGIN CERTIFICATE-----/ { n++; out = sprintf("%s/cert-%03d.pem", outdir, n); inside = 1 }
+        inside { print > out }
+        /-----END CERTIFICATE-----/ { if (inside) { close(out); inside = 0 } }
+    ' "$1"
+}
+
+# Writes the certificates in the file $1 to the file $2 as PEM. The input may
+# already be PEM, or it may be binary DER, or the Base64 of a DER certificate
+# with or without line breaks. Returns 1 when it is none of those.
+__jh_certs_to_pem() {
+    case "$(__jh_get_encoding_from_file "$1")" in
+    PEM)
+        cat "$1" >"$2"
+        ;;
+    "binary ASN.1")
+        openssl x509 -in "$1" -inform DER -outform PEM -out "$2" 2>/dev/null
+        ;;
+    *)
+        # The whitespace is removed because base64(1) rejects a blob that was
+        # pasted with indentation.
+        tr -d '[:space:]' <"$1" | base64 -d 2>/dev/null |
+            openssl x509 -inform DER -outform PEM -out "$2" 2>/dev/null
+        ;;
+    esac
+}
+
 __jh_get_identity_from_cert() {
     # TODO if there is no CN, get the identity from the first SAN.
     # When called with no arg, stdin is DER (from base64 -d); with a file arg the file is PEM.

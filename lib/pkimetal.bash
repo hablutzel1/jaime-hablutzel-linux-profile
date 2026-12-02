@@ -120,15 +120,6 @@ jh_pkimetal_check_updates() {
   fi
 }
 
-# Writes each PEM certificate found in $1 as a separate file $2/cert-NNN.pem.
-__jh_pkimetal_split_pem_chain() {
-  awk -v outdir="$2" '
-    /-----BEGIN CERTIFICATE-----/ { n++; out = sprintf("%s/cert-%03d.pem", outdir, n); inside = 1 }
-    inside { print > out }
-    /-----END CERTIFICATE-----/ { if (inside) { close(out); inside = 0 } }
-  ' "$1"
-}
-
 # Lints one PEM certificate. $1 is the file, $2 the severity, $3 the profile
 # ("autodetect" asks pkimetal which profile applies) and $4 the name to print
 # for the certificate, which defaults to the file name.
@@ -176,26 +167,6 @@ __jh_pkimetal_is_known_severity() {
   return 1
 }
 
-# Writes the certificates in the file $1 to the file $2 as PEM. The input may
-# already be PEM, or it may be binary DER, or the Base64 of a DER certificate
-# with or without line breaks. Returns 1 when it is none of those.
-__jh_pkimetal_to_pem() {
-  case "$(__jh_get_encoding_from_file "$1")" in
-  PEM)
-    cat "$1" >"$2"
-    ;;
-  "binary ASN.1")
-    openssl x509 -in "$1" -inform DER -outform PEM -out "$2" 2>/dev/null
-    ;;
-  *)
-    # The whitespace is removed because base64(1) rejects a blob that was
-    # pasted with indentation.
-    tr -d '[:space:]' <"$1" | base64 -d 2>/dev/null |
-      openssl x509 -inform DER -outform PEM -out "$2" 2>/dev/null
-    ;;
-  esac
-}
-
 # Lints every certificate in the PEM file $1, which came from the source named
 # $2, at severity $3 and with profile $4. $5 tells whether the profile was given
 # on the command line, which a chain does not accept. Returns 1 when the file
@@ -231,7 +202,7 @@ __jh_pkimetal_lint_pem() {
 
   local chain_dir
   chain_dir=$(mktemp -d)
-  __jh_pkimetal_split_pem_chain "$pem_file" "$chain_dir"
+  __jh_split_pem_chain "$pem_file" "$chain_dir"
 
   local chain_cert
   local chain_index=0
@@ -377,7 +348,7 @@ jh_pkimetal_lintcert() {
         echo "Error: $source_name is empty"
         status=1
       fi
-    elif ! __jh_pkimetal_to_pem "$source_file" "$pem_file"; then
+    elif ! __jh_certs_to_pem "$source_file" "$pem_file"; then
       echo "Error: $source_name is not a certificate in PEM, in DER, or in Base64"
       status=1
     elif ! __jh_pkimetal_lint_pem "$pem_file" "$source_name" "$severity" "$profile" "$profile_given"; then
