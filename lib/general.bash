@@ -44,6 +44,26 @@ jh_tmux_reset() {
   jh_tmux_attach
 }
 
+# Detach every other client of the current tmux session, e.g. one left by a dead SSH connection, so
+# the window fits this terminal again. Needed on tmux before 3.1, whose default window-size is
+# "smallest". Clients of other sessions stay attached.
+jh_tmux_fit() {
+  if [ -z "$TMUX" ]; then
+    echo "jh_tmux_fit: run it inside tmux." >&2
+    return 1
+  fi
+  local session me tty
+  session=$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}') || return
+  # Without -c, tmux picks the most recently active client of the session: the one typing this.
+  me=$(tmux display-message -p -t "$TMUX_PANE" '#{client_tty}') || return
+  tmux list-clients -t "$session" -F '#{client_tty}' | while read -r tty; do
+    if [ "$tty" != "$me" ]; then
+      echo "Detaching $tty"
+      tmux detach-client -t "$tty"
+    fi
+  done
+}
+
 jh_mine () {
 # TODO prompt for confirmation if I'm outside my home folder.
 # TODO check if it works if we are the "root" user itself.
