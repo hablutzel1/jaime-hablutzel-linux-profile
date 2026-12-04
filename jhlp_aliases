@@ -26,6 +26,14 @@ alias jh_n='echo processCompletedNotificationForITerm2!'
 # TODO study GitHub Copilot CLI that apparently allows to store executed commands in the shell history. From `echo $(github-copilot-cli alias -- "$0")`: copilot_gh-assist () { TMPFILE=$(mktemp); trap 'rm -f $TMPFILE' EXIT; if /opt/homebrew/bin/github-copilot-cli gh-assist "$@" --shellout $TMPFILE; then if [ -e "$TMPFILE" ]; then FIXED_CMD=$(cat $TMPFILE); history -s $(history 1 | cut -d' ' -f4-); history -s "$FIXED_CMD"; eval "$FIXED_CMD" else echo "Apologies! Extracting command failed" fi else return 1 fi }; alias 'gh?'='copilot_gh-assist';
 
 ###########################
+# sudo related
+###########################
+# Typed sudo takes the password from my workstation through jh_sudo when the SSH login has a relay,
+# and is plain sudo otherwise. Only interactive shells expand it; \sudo or `command sudo` skips it,
+# e.g. to type the password, or for `sudo -S`, which `sudo -A` refuses.
+alias sudo='jh_sudo'
+
+###########################
 # iptables/firewall related
 ###########################
 # TODO check is it really good practice to put 'sudo' in aliases definitions?.
