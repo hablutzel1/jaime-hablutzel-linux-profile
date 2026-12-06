@@ -642,15 +642,20 @@ jh_osslcertordered() {
 
 # Results of the last OCSP or CRL check, which jh_check_revocation compares:
 # the status (good, revoked or unknown) and, for a revoked certificate, its
-# revocation time and reason as OpenSSL prints them.
+# revocation time and reason as OpenSSL prints them. __jh_revocation_verified
+# is "yes" when the signature of the response or of every CRL checked was
+# verified, and "no" when it was not, e.g. because the issuer certificate is
+# not available.
 __jh_revocation_status=""
 __jh_revocation_time=""
 __jh_revocation_reason=""
+__jh_revocation_verified=""
 
 __jh_revocation_reset() {
     __jh_revocation_status=""
     __jh_revocation_time=""
     __jh_revocation_reason=""
+    __jh_revocation_verified=""
 }
 
 # Writes to __jh_revocation_cert_file_result the certificate to check: $1 when it
@@ -677,13 +682,114 @@ __jh_revocation_cert_file() {
     __jh_revocation_cert_file_result="$temp_file"
 }
 
+# Prints the AIA CA Issuers URL of the certificate in the file $1, if any.
+__jh_revocation_issuer_url() {
+    openssl x509 -in "$1" -noout -ext authorityInfoAccess 2>/dev/null | grep "CA Issuers" | head -1 | awk -F 'URI:' '{print $2}'
+}
+
+# Prints, as lowercase hex, the key identifier of the Authority Key Identifier
+# found in the output of "openssl x509 -text" or "openssl crl -text" given on
+# stdin, or nothing when there is none.
+__jh_revocation_aki_from_text() {
+    awk '/X509v3 Authority Key Identifier:/ {
+        getline
+        sub(/^[[:space:]]+/, ""); sub(/^keyid:/, ""); sub(/[[:space:]]+$/, ""); gsub(":", "")
+        if ($0 ~ /^[0-9A-Fa-f]+$/) print tolower($0)
+        exit
+    }'
+}
+
+# Prints, as lowercase hex, the SHA-1 hash of the DER encoding of the issuer
+# field of the certificate in the file $1, which is the issuerNameHash of an
+# OCSP CertID (RFC 6960 4.1.1).
+__jh_revocation_issuer_name_sha1() {
+    local der_file
+    der_file=$(mktemp)
+    if ! openssl x509 -in "$1" -outform DER -out "$der_file" 2>/dev/null; then
+        rm -f "${der_file:?}"
+        return 1
+    fi
+    # The offset and total length of the issuer: the third field of
+    # tbsCertificate, or the fourth when the explicit version [0] comes first.
+    local location
+    location=$(openssl asn1parse -inform DER -in "$der_file" 2>/dev/null | awk '
+        {
+            offset = $0; sub(/:.*/, "", offset)
+            depth = $0; sub(/^[^d]*d=/, "", depth); sub(/[^0-9].*/, "", depth)
+        }
+        depth == 1 { level1++; next }
+        depth == 2 && level1 == 1 {
+            fields++
+            if (fields == 1 && $0 ~ /cont \[ 0 \]/) skip = 1
+            if (fields == 3 + skip) {
+                header = $0; sub(/.*hl= */, "", header); sub(/[^0-9].*/, "", header)
+                length_ = $0; sub(/.* l= */, "", length_); sub(/[^0-9].*/, "", length_)
+                print offset + 0, header + length_
+                exit
+            }
+        }')
+    local offset="${location% *}" total="${location#* }"
+    if [ -z "$location" ]; then
+        rm -f "${der_file:?}"
+        return 1
+    fi
+    tail -c +"$((offset + 1))" "$der_file" | head -c "$total" | openssl sha1 -r | cut -d' ' -f1
+    rm -f "${der_file:?}"
+}
+
+# Writes to the file $2 a DER OCSP request for the certificate in the file $1,
+# built without its issuer certificate: the SHA-1 issuerKeyHash is taken from
+# the certificate's Authority Key Identifier, which equals it when the issuer
+# derived its key identifier with RFC 5280 4.2.1.2 method (1). When it used
+# another method, the responder does not recognize the certificate.
+__jh_ocsp_request_from_aki() {
+    local key_hash name_hash serial
+    key_hash=$(openssl x509 -in "$1" -noout -text 2>/dev/null | __jh_revocation_aki_from_text)
+    if [ "${#key_hash}" -ne 40 ]; then
+        echo "Error: the certificate has no 160-bit Authority Key Identifier to use as the issuer key hash" >&2
+        return 1
+    fi
+    if ! name_hash=$(__jh_revocation_issuer_name_sha1 "$1") || [ -z "$name_hash" ]; then
+        echo "Error: could not get the issuer name of the certificate" >&2
+        return 1
+    fi
+    serial=$(openssl x509 -in "$1" -noout -serial | sed 's/^serial=//')
+    local conf_file
+    conf_file=$(mktemp)
+    cat >"$conf_file" <<EOF
+asn1=SEQUENCE:ocsp_request
+[ocsp_request]
+tbs_request=SEQUENCE:tbs_request
+[tbs_request]
+request_list=SEQUENCE:request_list
+[request_list]
+request=SEQUENCE:request
+[request]
+cert_id=SEQUENCE:cert_id
+[cert_id]
+hash_algorithm=SEQUENCE:hash_algorithm
+issuer_name_hash=FORMAT:HEX,OCTETSTRING:$name_hash
+issuer_key_hash=FORMAT:HEX,OCTETSTRING:$key_hash
+serial_number=INTEGER:0x$serial
+[hash_algorithm]
+algorithm=OID:sha1
+parameters=NULL
+EOF
+    local status=0
+    openssl asn1parse -genconf "$conf_file" -noout -out "$2" >/dev/null 2>&1 || status=1
+    rm -f "${conf_file:?}"
+    if [ "$status" -ne 0 ]; then
+        echo "Error: could not build the OCSP request" >&2
+    fi
+    return "$status"
+}
+
 # Writes to the file $2, as PEM, the issuer of the certificate in the file $1,
 # downloaded from its AIA CA Issuers URL.
-# TODO a missing AIA CA Issuers is reported as an error. Is it mandatory for the CABF?
-# TODO if the certificate doesn't have an AIA, look into other sources like the CCADB or even even invoke an agent to search in the CA repository website.
+# TODO if the certificate doesn't have an AIA CA Issuers URL, look into other sources like the CCADB or even even invoke an agent to search in the CA repository website.
 __jh_revocation_issuer_file() {
     local issuer_url
-    issuer_url=$(openssl x509 -in "$1" -noout -ext authorityInfoAccess 2>/dev/null | grep "CA Issuers" | head -1 | awk -F 'URI:' '{print $2}')
+    issuer_url=$(__jh_revocation_issuer_url "$1")
     if [ -z "$issuer_url" ]; then
         echo "Error: the certificate has no AIA CA Issuers URL, which is needed to get its issuer" >&2
         return 1
@@ -715,35 +821,63 @@ __jh_check_ocsp_file() {
         echo "Error: the certificate has no AIA OCSP URL" >&2
         return 1
     fi
-    local issuer_file
-    issuer_file=$(mktemp)
-    if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
-        rm -f "${issuer_file:?}"
-        return 1
-    fi
-    echo "OCSP responder: $ocsp_url"
     local output
-    output=$(openssl ocsp -issuer "$issuer_file" -cert "$cert_file" -no_nonce -url "$ocsp_url" -resp_text 2>&1)
-    rm -f "${issuer_file:?}"
-    echo "$output"
+    if [ -n "$(__jh_revocation_issuer_url "$cert_file")" ]; then
+        local issuer_file
+        issuer_file=$(mktemp)
+        if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
+            rm -f "${issuer_file:?}"
+            return 1
+        fi
+        echo "OCSP responder: $ocsp_url"
+        output=$(openssl ocsp -issuer "$issuer_file" -cert "$cert_file" -no_nonce -url "$ocsp_url" -resp_text 2>&1)
+        rm -f "${issuer_file:?}"
+        echo "$output"
+        # The status is on the line "<cert_file>: <status>", followed by the
+        # revocation time and reason of a revoked certificate.
+        __jh_revocation_status=$(echo "$output" | awk -v p="$cert_file: " 'index($0, p) == 1 { print substr($0, length(p) + 1) }' | head -1)
+        __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Reason: //p' | head -1)
+        if echo "$output" | grep -q '^Response verify OK'; then
+            __jh_revocation_verified=yes
+        else
+            __jh_revocation_verified=no
+            echo "Warning: the signature of the OCSP response could not be verified"
+        fi
+    else
+        echo "The certificate has no AIA CA Issuers URL, so the request is built from its Authority Key Identifier"
+        echo "and the signature of the response is NOT verified."
+        local request_file
+        request_file=$(mktemp)
+        if ! __jh_ocsp_request_from_aki "$cert_file" "$request_file"; then
+            rm -f "${request_file:?}"
+            return 1
+        fi
+        echo "OCSP responder: $ocsp_url"
+        output=$(openssl ocsp -reqin "$request_file" -url "$ocsp_url" -noverify -resp_text 2>&1)
+        rm -f "${request_file:?}"
+        echo "$output"
+        __jh_revocation_verified=no
+        # Without -cert, OpenSSL prints the status only in the response text.
+        __jh_revocation_status=$(echo "$output" | sed -n 's/^[[:space:]]*Cert Status: //p' | head -1)
+        __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Revocation Reason: \(.*\) (0x[0-9a-fA-F]*)$/\1/p' | head -1)
+    fi
 
-    # The status is on the line "<cert_file>: <status>", followed by the
-    # revocation time and reason of a revoked certificate.
-    __jh_revocation_status=$(echo "$output" | awk -v p="$cert_file: " 'index($0, p) == 1 { print substr($0, length(p) + 1) }' | head -1)
     case "$__jh_revocation_status" in
     good)
+        __jh_revocation_reason=""
         return 0
         ;;
     revoked)
         __jh_revocation_time=$(echo "$output" | sed -n 's/^[[:space:]]*Revocation Time: //p' | head -1)
-        __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Reason: //p' | head -1)
         return 2
         ;;
     unknown)
+        __jh_revocation_reason=""
         return 3
         ;;
     *)
         __jh_revocation_status=""
+        __jh_revocation_reason=""
         echo "Error: the OCSP response gives no status for the certificate" >&2
         return 1
         ;;
@@ -752,6 +886,9 @@ __jh_check_ocsp_file() {
 
 # Checks the certificate in the file $1 against every CRL at an HTTP URL of its
 # CRL distribution points. Each CRL must verify with the certificate's issuer.
+# When the certificate has no AIA CA Issuers URL, so its issuer is not
+# available, each CRL must instead have the certificate's issuer name and, when
+# both have one, its Authority Key Identifier, and its signature is NOT verified.
 # Returns 0 when good, 2 when revoked and 1 on error, including when a CRL
 # could not be checked and none lists the certificate.
 # TODO support delta CRLs (Freshest CRL extension).
@@ -766,9 +903,19 @@ __jh_check_crls_file() {
     fi
     local issuer_file
     issuer_file=$(mktemp)
-    if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
-        rm -f "${issuer_file:?}"
-        return 1
+    local cert_issuer="" cert_aki=""
+    if [ -n "$(__jh_revocation_issuer_url "$cert_file")" ]; then
+        if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
+            rm -f "${issuer_file:?}"
+            return 1
+        fi
+        __jh_revocation_verified=yes
+    else
+        echo "The certificate has no AIA CA Issuers URL, so each CRL is matched by issuer name and Authority Key Identifier"
+        echo "and its signature is NOT verified."
+        __jh_revocation_verified=no
+        cert_issuer=$(openssl x509 -in "$cert_file" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=//')
+        cert_aki=$(openssl x509 -in "$cert_file" -noout -text | __jh_revocation_aki_from_text)
     fi
     local serial
     serial=$(openssl x509 -in "$cert_file" -noout -serial | sed 's/^serial=//')
@@ -776,7 +923,7 @@ __jh_check_crls_file() {
 
     local crl_file
     crl_file=$(mktemp)
-    local url inform crl_text entry
+    local url inform crl_text entry crl_issuer crl_aki
     local failed=false
     for url in $crl_urls; do
         echo "CRL: $url"
@@ -788,10 +935,35 @@ __jh_check_crls_file() {
         # Served as DER most of the time, but some CAs serve PEM.
         inform=DER
         openssl crl -in "$crl_file" -inform DER -noout 2>/dev/null || inform=PEM
-        if ! openssl crl -in "$crl_file" -inform "$inform" -CAfile "$issuer_file" -noout >/dev/null 2>&1; then
-            echo "  Error: it is not a CRL, or its signature does not verify with the issuer of the certificate"
-            failed=true
-            continue
+        if [ "$__jh_revocation_verified" = yes ]; then
+            if ! openssl crl -in "$crl_file" -inform "$inform" -CAfile "$issuer_file" -noout >/dev/null 2>&1; then
+                echo "  Error: it is not a CRL, or its signature does not verify with the issuer of the certificate"
+                failed=true
+                continue
+            fi
+        else
+            if ! openssl crl -in "$crl_file" -inform "$inform" -noout 2>/dev/null; then
+                echo "  Error: it is not a CRL"
+                failed=true
+                continue
+            fi
+            crl_issuer=$(openssl crl -in "$crl_file" -inform "$inform" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=//')
+            if [ "$crl_issuer" != "$cert_issuer" ]; then
+                echo "  Error: it is issued by \"$crl_issuer\", not by the certificate's issuer"
+                failed=true
+                continue
+            fi
+            crl_aki=$(openssl crl -in "$crl_file" -inform "$inform" -noout -text | __jh_revocation_aki_from_text)
+            if [ -n "$crl_aki" ] && [ -n "$cert_aki" ]; then
+                if [ "$crl_aki" != "$cert_aki" ]; then
+                    echo "  Error: its Authority Key Identifier $crl_aki differs from the certificate's, $cert_aki"
+                    failed=true
+                    continue
+                fi
+                echo "  Issuer name and Authority Key Identifier match; signature NOT verified"
+            else
+                echo "  Issuer name matches (no Authority Key Identifier to compare); signature NOT verified"
+            fi
         fi
         crl_text=$(openssl crl -in "$crl_file" -inform "$inform" -noout -text)
         echo "$crl_text" | sed -n 's/^[[:space:]]*\(Last Update: .*\)/  \1/p; s/^[[:space:]]*\(Next Update: .*\)/  \1/p'
@@ -866,6 +1038,7 @@ jh_check_revocation() {
     local ocsp_status="${__jh_revocation_status:-error}"
     local ocsp_time="$__jh_revocation_time"
     local ocsp_reason="$__jh_revocation_reason"
+    local ocsp_verified="${__jh_revocation_verified:--}"
 
     echo
     echo "=== CRLs"
@@ -873,6 +1046,7 @@ jh_check_revocation() {
     local crl_status="${__jh_revocation_status:-error}"
     local crl_time="$__jh_revocation_time"
     local crl_reason="$__jh_revocation_reason"
+    local crl_verified="${__jh_revocation_verified:--}"
 
     if [ "$cert_file" != "$1" ]; then
         rm -f "${cert_file:?}"
@@ -880,9 +1054,12 @@ jh_check_revocation() {
 
     echo
     echo "=== Comparison"
-    printf '%-6s %-8s %-26s %s\n' "" "Status" "Revocation time" "Reason"
-    printf '%-6s %-8s %-26s %s\n' "OCSP" "$ocsp_status" "${ocsp_time:--}" "${ocsp_reason:--}"
-    printf '%-6s %-8s %-26s %s\n' "CRLs" "$crl_status" "${crl_time:--}" "${crl_reason:--}"
+    printf '%-6s %-8s %-9s %-26s %s\n' "" "Status" "Verified" "Revocation time" "Reason"
+    printf '%-6s %-8s %-9s %-26s %s\n' "OCSP" "$ocsp_status" "$ocsp_verified" "${ocsp_time:--}" "${ocsp_reason:--}"
+    printf '%-6s %-8s %-9s %-26s %s\n' "CRLs" "$crl_status" "$crl_verified" "${crl_time:--}" "${crl_reason:--}"
+    if [ "$ocsp_verified" = no ] || [ "$crl_verified" = no ]; then
+        echo "Warning: a signature was NOT verified, so that result may not come from the CA."
+    fi
 
     if [ "$ocsp_status" = error ] || [ "$crl_status" = error ]; then
         echo "Cannot compare: a check failed."
