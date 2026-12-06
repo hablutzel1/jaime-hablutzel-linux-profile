@@ -18,32 +18,47 @@ jh_update_profile() {
   git -C ~/.jaime-hablutzel-linux-profile pull --ff-only && echo "Open a new terminal to load the changes."
 }
 
-# Start the detached "ai" session if there is none, as an SSH login does.
-__jh_tmux_start_ai() {
-  tmux has-session -t =ai 2> /dev/null || tmux new-session -d -s ai -n ai -c "$HOME"
+# Rename tmux session $1, a former name, to $2, and its window named $1 too, unless $2 exists.
+__jh_tmux_rename() {
+  tmux has-session -t "=$1" 2> /dev/null || return 0
+  tmux has-session -t "=$2" 2> /dev/null && return 0
+  tmux rename-session -t "=$1" "$2"
+  tmux rename-window -t "=$2:$1" "$2" 2> /dev/null
+  return 0
 }
 
-# Attach the "human" session as an SSH login does, starting the sessions that are missing, e.g. to
+# Start the detached sessions an SSH login needs, if missing: "main", mine, and "agent", where
+# jh-remote runs commands. "main" comes first and alone, so that a tmux server it starts shows in
+# the process list as `tmux new-session -d -s main`. Sessions under their former names, "human"
+# and "ai", are renamed instead.
+__jh_tmux_start_sessions() {
+  __jh_tmux_rename human main
+  __jh_tmux_rename ai agent
+  tmux has-session -t =main 2> /dev/null || tmux new-session -d -s main || return
+  tmux has-session -t =agent 2> /dev/null || tmux new-session -d -s agent -n agent -c "$HOME"
+}
+
+# Attach the "main" session as an SSH login does, starting the sessions that are missing, e.g. to
 # return to it after detaching. Does nothing inside tmux.
 jh_tmux_attach() {
   if [ -n "$TMUX" ]; then
     return 0
   fi
-  __jh_tmux_start_ai || return
+  __jh_tmux_start_sessions || return
   # exec, so this script does not stay in the process list as the client's parent. An ignored HUP,
   # as jh_tmux_reset leaves it, would stay ignored by the client too.
   trap - HUP
-  exec tmux new-session -A -s human
+  exec tmux attach -t main
 }
 
 # Kill my tmux server and all its sessions, e.g. to drop settings no longer in ~/.tmux.conf, then
-# start the "ai" session again. Run from inside tmux, it ends the current pane too; outside tmux, it
-# then attaches the "human" session.
+# start the sessions again. Run from inside tmux, it ends the current pane too; outside tmux, it
+# then attaches the "main" session.
 jh_tmux_reset() {
   # Survive the hangup kill-server sends to the panes when run from inside tmux.
   trap '' HUP
   tmux kill-server 2> /dev/null
-  __jh_tmux_start_ai || return
+  __jh_tmux_start_sessions || return
   jh_tmux_attach
 }
 

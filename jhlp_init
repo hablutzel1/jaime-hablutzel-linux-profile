@@ -8,7 +8,7 @@ unset TMOUT 2>/dev/null || true
 
 # Interactive shells that a terminal or an SSH login opens in the home directory start in ~/Desktop
 # instead, where it exists. Only top-level shells (SHLVL 1): a nested shell, or a tmux pane such as
-# the "ai" one started in the home directory, stays where it was opened. A tmux session started at
+# the "agent" one started in the home directory, stays where it was opened. A tmux session started at
 # an SSH login still opens in ~/Desktop, since the login shell is already there when it starts tmux.
 case $- in
   *i*)

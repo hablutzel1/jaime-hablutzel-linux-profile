@@ -245,20 +245,19 @@ remove_all_matches 'JHLP_PREFER_SCREEN'
 remove_matching_line ~/.zprofile 'JHLP_PREFER_SCREEN'
 remove_all_matches 'screen -R'
 # tmux starts automatically for SSH logins only, never for local terminals, unless JHLP_FORCE_NO_TMUX=1.
-# SSH logins also start a detached "ai" session if there is none, for agent commands to run in.
-# Until an agent first uses it, it holds a plain shell, which the agent then replaces.
+# SSH logins attach the "main" session, starting it and a detached "agent" session, for jh-remote
+# commands to run in, when missing (jh_tmux_attach). Until jh-remote first uses it, "agent" holds a
+# plain shell, which jh-remote then replaces.
 cp $DIR/.tmux.conf ~/.tmux.conf
-# A running tmux server read the config only when it started, and the "ai" session keeps it running
+# A running tmux server read the config only when it started, and the "agent" session keeps it running
 # across logins, so reload the config into it. Settings removed from the file stay until jh_tmux_reset.
 if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
   tmux source-file ~/.tmux.conf
 fi
 if is_bash; then
-  append_profile_file 'tmux new-session' 'if [ "$JHLP_FORCE_NO_TMUX" != 1 ] && [ -n "$SSH_CONNECTION" ] && [ -z "$TMUX" ] && command -v tmux >/dev/null 2>&1; then tmux has-session -t =ai 2>/dev/null || tmux new-session -d -s ai -n ai -c "$HOME"; tmux new-session -A -s human; fi'
-fi
-# Renaming the login session from its former name, so that a running one is reattached instead of a new one started.
-if command -v tmux >/dev/null 2>&1 && tmux has-session -t =main 2>/dev/null && ! tmux has-session -t =human 2>/dev/null; then
-  tmux rename-session -t =main human
+  # Removing the former login line, which ran the tmux commands itself.
+  remove_all_matches 'tmux new-session'
+  append_profile_file 'jh_tmux_attach' 'if [ "$JHLP_FORCE_NO_TMUX" != 1 ] && [ -n "$SSH_CONNECTION" ] && [ -z "$TMUX" ] && command -v tmux >/dev/null 2>&1; then ~/.jaime-hablutzel-linux-profile/bin/jh_tmux_attach; fi'
 fi
 if is_bash; then
   # Removing remnants of: Close Bash sessions after $BASH_IDLE_SESSION_TIMEOUT seconds of inactivity.
