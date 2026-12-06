@@ -810,16 +810,21 @@ __jh_revocation_issuer_file() {
     return "$status"
 }
 
-# Checks the certificate in the file $1 with its OCSP responder. Returns 0 when
-# good, 2 when revoked, 3 when unknown and 1 on error.
+# Checks the certificate in the file $1 with its OCSP responder: the URL $2
+# when given, otherwise the AIA OCSP URL. Returns 0 when good, 2 when revoked,
+# 3 when unknown and 1 on error.
 __jh_check_ocsp_file() {
     local cert_file="$1"
     __jh_revocation_reset
-    local ocsp_url
-    ocsp_url=$(openssl x509 -in "$cert_file" -noout -ocsp_uri | head -1)
+    local aia_ocsp_url ocsp_url
+    aia_ocsp_url=$(openssl x509 -in "$cert_file" -noout -ocsp_uri | head -1)
+    ocsp_url="${2:-$aia_ocsp_url}"
     if [ -z "$ocsp_url" ]; then
-        echo "Error: the certificate has no AIA OCSP URL" >&2
+        echo "Error: the certificate has no AIA OCSP URL; give one with --ocsp-url" >&2
         return 1
+    fi
+    if [ -n "$2" ]; then
+        echo "Using the OCSP URL given, instead of the certificate's AIA OCSP URL (${aia_ocsp_url:-none})."
     fi
     local output
     if [ -n "$(__jh_revocation_issuer_url "$cert_file")" ]; then
@@ -998,12 +1003,18 @@ __jh_check_crls_file() {
 
 # Checks the revocation status of a certificate with its OCSP responder. $1 is
 # the certificate file, or a TLS server whose certificate is checked, on port $2
-# (default 443). Returns 0 when good, 2 when revoked, 3 when unknown and 1 on
-# error.
+# (default 443). An optional first argument "--ocsp-url <URL>" sends the request
+# to that URL instead of the certificate's AIA OCSP URL, or when it has none.
+# Returns 0 when good, 2 when revoked, 3 when unknown and 1 on error.
 jh_check_ocsp() {
+    local ocsp_url=""
+    if [ "$1" = --ocsp-url ]; then
+        ocsp_url="$2"
+        shift 2
+    fi
     __jh_revocation_cert_file "$1" "$2" || return 1
     local cert_file="$__jh_revocation_cert_file_result"
-    __jh_check_ocsp_file "$cert_file"
+    __jh_check_ocsp_file "$cert_file" "$ocsp_url"
     local status=$?
     if [ "$cert_file" != "$1" ]; then
         rm -f "${cert_file:?}"
@@ -1027,14 +1038,19 @@ jh_check_crls() {
 # Checks the revocation status of a certificate with both its OCSP responder and
 # its CRLs, then reports whether they agree on the status and, for a revoked
 # certificate, on the revocation time and reason. Takes the same arguments as
-# jh_check_ocsp. Returns 0 when they agree, and 1 when they do not or when
-# either check fails.
+# jh_check_ocsp, including "--ocsp-url <URL>". Returns 0 when they agree, and 1
+# when they do not or when either check fails.
 jh_check_revocation() {
+    local ocsp_url=""
+    if [ "$1" = --ocsp-url ]; then
+        ocsp_url="$2"
+        shift 2
+    fi
     __jh_revocation_cert_file "$1" "$2" || return 1
     local cert_file="$__jh_revocation_cert_file_result"
 
     echo "=== OCSP"
-    __jh_check_ocsp_file "$cert_file"
+    __jh_check_ocsp_file "$cert_file" "$ocsp_url"
     local ocsp_status="${__jh_revocation_status:-error}"
     local ocsp_time="$__jh_revocation_time"
     local ocsp_reason="$__jh_revocation_reason"
