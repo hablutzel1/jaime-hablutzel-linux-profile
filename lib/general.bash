@@ -30,7 +30,10 @@ jh_tmux_attach() {
     return 0
   fi
   __jh_tmux_start_ai || return
-  tmux new-session -A -s human
+  # exec, so this script does not stay in the process list as the client's parent. An ignored HUP,
+  # as jh_tmux_reset leaves it, would stay ignored by the client too.
+  trap - HUP
+  exec tmux new-session -A -s human
 }
 
 # Kill my tmux server and all its sessions, e.g. to drop settings no longer in ~/.tmux.conf, then
@@ -127,7 +130,8 @@ sudo iptables -n -v --line-numbers -L $@
 # Otherwise it is plain sudo.
 jh_sudo() {
   local helper
-  helper=$(ls -t "/tmp/agent-tmux-$(id -u)"/jobs/*/relay 2>/dev/null | head -1)
+  # /tmp/agent-tmux-<uid> holds those of logins made before the new name.
+  helper=$(ls -t "/tmp/jh-remote-$(id -u)"/jobs/*/relay "/tmp/agent-tmux-$(id -u)"/jobs/*/relay 2>/dev/null | head -1)
   if [ -n "$helper" ]; then
     SUDO_ASKPASS=$helper /usr/bin/sudo -A "$@"
   else
