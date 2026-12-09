@@ -659,8 +659,10 @@ __jh_revocation_reset() {
 }
 
 # Writes to __jh_revocation_cert_file_result the certificate to check: $1 when it
-# is a file, otherwise the leaf certificate that the TLS server $1 presents on
-# port $2 (default 443), saved to a temporary file that the caller removes.
+# is a file, otherwise the leaf certificate that a TLS server presents, saved to
+# a temporary file that the caller removes. The server is $1 as a host name on
+# port $2 (default 443), or a URL such as https://example.org:8443/path, whose
+# port, when it has one, takes precedence over $2.
 __jh_revocation_cert_file() {
     __jh_revocation_cert_file_result=""
     if [ -f "$1" ]; then
@@ -668,14 +670,46 @@ __jh_revocation_cert_file() {
         return 0
     fi
     if [ -z "$1" ]; then
-        echo "Error: give a certificate file, or a host name and optionally a port" >&2
+        echo "Error: give a certificate file, a host name and optionally a port, or a URL" >&2
         return 1
     fi
+    local host="$1" port="${2:-443}"
+    case "$host" in
+    *://*)
+        # Strip the scheme, then the path, query or fragment, then any user info.
+        host="${host#*://}"
+        host="${host%%[/?#]*}"
+        host="${host##*@}"
+        case "$host" in
+        \[*\]:*)
+            port="${host##*]:}"
+            host="${host%:*}"
+            ;;
+        \[*\]) ;;
+        *:*)
+            port="${host##*:}"
+            host="${host%:*}"
+            ;;
+        esac
+        # An IPv6 literal is written in brackets in a URL but not in -servername.
+        host="${host#\[}"
+        host="${host%\]}"
+        ;;
+    esac
+    if [ -z "$host" ] || ! [[ "$port" =~ ^[0-9]+$ ]]; then
+        echo "Error: could not get a host name and port from \"$1\"" >&2
+        return 1
+    fi
+    local connect="$host:$port"
+    case "$host" in
+    *:*) connect="[$host]:$port" ;;
+    esac
+    echo "Getting the certificate presented by $connect"
     local temp_file
     temp_file=$(mktemp)
-    if ! openssl s_client -connect "$1:${2:-443}" -servername "$1" </dev/null 2>/dev/null |
+    if ! openssl s_client -connect "$connect" -servername "$host" </dev/null 2>/dev/null |
         openssl x509 -outform PEM >"$temp_file" 2>/dev/null; then
-        echo "Error: could not get a certificate from $1:${2:-443}" >&2
+        echo "Error: could not get a certificate from $connect" >&2
         rm -f "${temp_file:?}"
         return 1
     fi
@@ -1002,8 +1036,8 @@ __jh_check_crls_file() {
 }
 
 # Checks the revocation status of a certificate with its OCSP responder. $1 is
-# the certificate file, or a TLS server whose certificate is checked, on port $2
-# (default 443). An optional first argument "--ocsp-url <URL>" sends the request
+# the certificate file, or a TLS server whose certificate is checked: a host
+# name on port $2 (default 443), or a URL such as https://example.org:8443. An optional first argument "--ocsp-url <URL>" sends the request
 # to that URL instead of the certificate's AIA OCSP URL, or when it has none.
 # Returns 0 when good, 2 when revoked, 3 when unknown and 1 on error.
 jh_check_ocsp() {
