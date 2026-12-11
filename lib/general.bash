@@ -27,15 +27,45 @@ __jh_tmux_rename() {
   return 0
 }
 
+# Prints the path of my tmux runner, jh_tmux_runner.sh next to this file, in /tmp/jh-remote-<uid>/,
+# copying it there first under the name jh-remote gives it, made from its content, so that a login
+# and jh-remote start the same runner. The directory is used only as jh-remote uses it: a real
+# directory of mine with mode 700, since another user could create it first in /tmp.
+__jh_tmux_runner() {
+  local base src hash mode f
+  base=/tmp/jh-remote-$(id -u)
+  src=$(dirname "${BASH_SOURCE[0]}")/jh_tmux_runner.sh
+  [ -r "$src" ] || { echo "$src is missing" >&2; return 1; }
+  mkdir -m 700 "$base" 2> /dev/null
+  if [ "$(uname)" = Darwin ]; then
+    mode=$(/usr/bin/stat -f %Lp "$base" 2> /dev/null)
+    hash=$(shasum < "$src")
+  else
+    mode=$(stat -c %a "$base" 2> /dev/null)
+    hash=$(sha1sum < "$src")
+  fi
+  if [ -L "$base" ] || [ ! -d "$base" ] || [ ! -O "$base" ] || [ "$mode" != 700 ]; then
+    echo "Refusing to use $base, which is not a directory of mine with mode 700." >&2
+    return 1
+  fi
+  f=$base/runner-$(printf %s "$hash" | cut -c1-12).sh
+  if [ -f "$f" ]; then
+    touch "$f"
+  else
+    cp "$src" "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || return 1
+  fi
+  printf '%s\n' "$f"
+}
+
 # Start the detached sessions an SSH login needs, if missing: "main", mine, and "agent", where
-# jh-remote runs commands. "main" comes first and alone, so that a tmux server it starts shows in
-# the process list as `tmux new-session -d -s main`. Sessions under their former names, "human"
-# and "ai", are renamed instead.
+# jh-remote runs commands, through the runner, which restores them as they were when they last
+# closed. Sessions under their former names, "human" and "ai", are renamed instead.
 __jh_tmux_start_sessions() {
+  local runner
   __jh_tmux_rename human main
   __jh_tmux_rename ai agent
-  tmux has-session -t =main 2> /dev/null || tmux new-session -d -s main || return
-  tmux has-session -t =agent 2> /dev/null || tmux new-session -d -s agent -n agent -c "$HOME"
+  runner=$(__jh_tmux_runner) || return
+  bash "$runner" --start
 }
 
 # Attach the "main" session as an SSH login does, starting the sessions that are missing, e.g. to
@@ -52,11 +82,14 @@ jh_tmux_attach() {
 }
 
 # Kill my tmux server and all its sessions, e.g. to drop settings no longer in ~/.tmux.conf, then
-# start the sessions again. Run from inside tmux, it ends the current pane too; outside tmux, it
+# start the sessions again, showing the output they had. Run from inside tmux, it ends the current pane too; outside tmux, it
 # then attaches the "main" session.
 jh_tmux_reset() {
+  local runner
   # Survive the hangup kill-server sends to the panes when run from inside tmux.
   trap '' HUP
+  # Saved first, so that the sessions start again as they were.
+  runner=$(__jh_tmux_runner) && bash "$runner" --save
   tmux kill-server 2> /dev/null
   __jh_tmux_start_sessions || return
   jh_tmux_attach
@@ -145,8 +178,7 @@ sudo iptables -n -v --line-numbers -L $@
 # Otherwise it is plain sudo.
 jh_sudo() {
   local helper
-  # /tmp/agent-tmux-<uid> holds those of logins made before the new name.
-  helper=$(ls -t "/tmp/jh-remote-$(id -u)"/jobs/*/relay "/tmp/agent-tmux-$(id -u)"/jobs/*/relay 2>/dev/null | head -1)
+  helper=$(ls -t "/tmp/jh-remote-$(id -u)"/jobs/*/relay 2>/dev/null | head -1)
   if [ -n "$helper" ]; then
     SUDO_ASKPASS=$helper /usr/bin/sudo -A "$@"
   else
