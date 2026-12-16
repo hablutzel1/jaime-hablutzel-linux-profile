@@ -844,11 +844,105 @@ __jh_revocation_issuer_file() {
     return "$status"
 }
 
+# Prints the subject and SHA-256 fingerprint of each certificate in the PEM
+# file $1, indented.
+__jh_revocation_print_certs() {
+    local dir cert
+    dir=$(mktemp -d)
+    awk -v d="$dir" '/-----BEGIN CERTIFICATE-----/ { n++; p = 1 } p { print > (d "/" n ".pem") } /-----END CERTIFICATE-----/ { p = 0; close(d "/" n ".pem") }' "$1"
+    for cert in "$dir"/*.pem; do
+        [ -f "$cert" ] || continue
+        echo "  $(openssl x509 -in "$cert" -noout -subject -nameopt oneline,-esc_msb | sed 's/^subject=//')"
+        echo "    SHA-256: $(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2)"
+    done
+    rm -rf "${dir:?}"
+}
+
+# Prints where OpenSSL's default trust store is: its file and its directory,
+# which the SSL_CERT_FILE and SSL_CERT_DIR environment variables override.
+__jh_openssl_default_store() {
+    local dir
+    dir=$(openssl version -d | sed -E 's/^OPENSSLDIR: "(.*)"$/\1/')
+    echo "${SSL_CERT_FILE:-$dir/cert.pem} and ${SSL_CERT_DIR:-$dir/certs}"
+}
+
+# Parses the options of jh_check_ocsp and jh_check_revocation, which come
+# before their other arguments, into __jh_ocsp_url, __jh_ocsp_trust (aia,
+# store, file or none) and __jh_ocsp_ca_file, and the number of arguments they
+# took into __jh_ocsp_consumed. Returns 1 on an invalid option.
+__jh_ocsp_options() {
+    __jh_ocsp_url=""
+    __jh_ocsp_trust=aia
+    __jh_ocsp_ca_file=""
+    __jh_ocsp_consumed=0
+    local trust_options=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --ocsp-url)
+            if [ -z "$2" ]; then
+                echo "Error: --ocsp-url needs a URL" >&2
+                return 1
+            fi
+            __jh_ocsp_url="$2"
+            shift 2
+            __jh_ocsp_consumed=$((__jh_ocsp_consumed + 2))
+            ;;
+        --trust-store)
+            __jh_ocsp_trust=store
+            trust_options=$((trust_options + 1))
+            shift
+            __jh_ocsp_consumed=$((__jh_ocsp_consumed + 1))
+            ;;
+        --ca-file)
+            if [ ! -f "$2" ] || ! grep -q -- '-----BEGIN CERTIFICATE-----' "$2"; then
+                echo "Error: --ca-file needs a file with one or more PEM certificates" >&2
+                return 1
+            fi
+            __jh_ocsp_trust="file"
+            __jh_ocsp_ca_file="$2"
+            trust_options=$((trust_options + 1))
+            shift 2
+            __jh_ocsp_consumed=$((__jh_ocsp_consumed + 2))
+            ;;
+        --no-verify)
+            __jh_ocsp_trust=none
+            trust_options=$((trust_options + 1))
+            shift
+            __jh_ocsp_consumed=$((__jh_ocsp_consumed + 1))
+            ;;
+        --)
+            __jh_ocsp_consumed=$((__jh_ocsp_consumed + 1))
+            break
+            ;;
+        -*)
+            echo "Error: unknown option $1" >&2
+            return 1
+            ;;
+        *)
+            break
+            ;;
+        esac
+    done
+    if [ "$trust_options" -gt 1 ]; then
+        echo "Error: give only one of --trust-store, --ca-file and --no-verify" >&2
+        return 1
+    fi
+}
+
 # Checks the certificate in the file $1 with its OCSP responder: the URL $2
-# when given, otherwise the AIA OCSP URL. Returns 0 when good, 2 when revoked,
-# 3 when unknown and 1 on error.
+# when given, otherwise the AIA OCSP URL. $3 says what the signature of the
+# response is verified with, as __jh_ocsp_options parses it:
+# - aia (the default): the issuer from the certificate's AIA CA Issuers URL is
+#   the only trust anchor, as a partial chain, so its root does not need to be
+#   trusted. Without that URL the response is NOT verified.
+# - store: OpenSSL's default trust store, with that issuer as an untrusted
+#   intermediate.
+# - file: the PEM certificates in the file $4 are the only trust anchors, as a
+#   partial chain.
+# - none: the response is NOT verified.
+# Returns 0 when good, 2 when revoked, 3 when unknown and 1 on error.
 __jh_check_ocsp_file() {
-    local cert_file="$1"
+    local cert_file="$1" trust="${3:-aia}" ca_file="$4"
     __jh_revocation_reset
     local aia_ocsp_url ocsp_url
     aia_ocsp_url=$(openssl x509 -in "$cert_file" -noout -ocsp_uri | head -1)
@@ -860,45 +954,88 @@ __jh_check_ocsp_file() {
     if [ -n "$2" ]; then
         echo "Using the OCSP URL given, instead of the certificate's AIA OCSP URL (${aia_ocsp_url:-none})."
     fi
-    local output
-    if [ -n "$(__jh_revocation_issuer_url "$cert_file")" ]; then
-        local issuer_file
+    local issuer_url
+    issuer_url=$(__jh_revocation_issuer_url "$cert_file")
+    local issuer_file="" request_file=""
+    # How OpenSSL identifies the certificate, and how it verifies the response.
+    local request_args=() verify_args=()
+    if [ -n "$issuer_url" ]; then
         issuer_file=$(mktemp)
         if ! __jh_revocation_issuer_file "$cert_file" "$issuer_file"; then
             rm -f "${issuer_file:?}"
             return 1
         fi
-        echo "OCSP responder: $ocsp_url"
-        output=$(openssl ocsp -issuer "$issuer_file" -cert "$cert_file" -no_nonce -url "$ocsp_url" -resp_text 2>&1)
-        rm -f "${issuer_file:?}"
-        echo "$output"
-        # The status is on the line "<cert_file>: <status>", followed by the
-        # revocation time and reason of a revoked certificate.
-        __jh_revocation_status=$(echo "$output" | awk -v p="$cert_file: " 'index($0, p) == 1 { print substr($0, length(p) + 1) }' | head -1)
-        __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Reason: //p' | head -1)
-        if echo "$output" | grep -q '^Response verify OK'; then
-            __jh_revocation_verified=yes
-        else
-            __jh_revocation_verified=no
-            echo "Warning: the signature of the OCSP response could not be verified"
-        fi
+        request_args=(-issuer "$issuer_file" -cert "$cert_file")
     else
-        echo "The certificate has no AIA CA Issuers URL, so the request is built from its Authority Key Identifier"
-        echo "and the signature of the response is NOT verified."
-        local request_file
+        echo "The certificate has no AIA CA Issuers URL, so the request is built from its Authority Key Identifier."
         request_file=$(mktemp)
         if ! __jh_ocsp_request_from_aki "$cert_file" "$request_file"; then
             rm -f "${request_file:?}"
             return 1
         fi
-        echo "OCSP responder: $ocsp_url"
-        output=$(openssl ocsp -reqin "$request_file" -url "$ocsp_url" -noverify -resp_text 2>&1)
-        rm -f "${request_file:?}"
-        echo "$output"
-        __jh_revocation_verified=no
+        request_args=(-reqin "$request_file")
+    fi
+
+    echo "OCSP responder: $ocsp_url"
+    case "$trust" in
+    aia)
+        if [ -n "$issuer_file" ]; then
+            echo "Verifying the response with the issuer from $issuer_url as the only trust anchor:"
+            __jh_revocation_print_certs "$issuer_file"
+            verify_args=(-CAfile "$issuer_file" -no-CApath -no-CAstore -partial_chain)
+        else
+            echo "The signature of the response will NOT be verified: there is no issuer to verify it with."
+            verify_args=(-noverify)
+        fi
+        ;;
+    store)
+        echo "Verifying the response with OpenSSL's default trust store ($(__jh_openssl_default_store))."
+        if [ -n "$issuer_file" ]; then
+            echo "The issuer from $issuer_url is an untrusted intermediate:"
+            __jh_revocation_print_certs "$issuer_file"
+        fi
+        ;;
+    file)
+        echo "Verifying the response with the certificates in $ca_file as the only trust anchors:"
+        __jh_revocation_print_certs "$ca_file"
+        # Also as -verify_other, where OpenSSL looks for the signer when the
+        # response does not include it, as when the CA signs it directly.
+        verify_args=(-CAfile "$ca_file" -verify_other "$ca_file" -no-CApath -no-CAstore -partial_chain)
+        ;;
+    none)
+        echo "The signature of the response will NOT be verified (--no-verify)."
+        verify_args=(-noverify)
+        ;;
+    *)
+        echo "Error: unknown verification mode \"$trust\"" >&2
+        [ -n "$issuer_file" ] && rm -f "${issuer_file:?}"
+        [ -n "$request_file" ] && rm -f "${request_file:?}"
+        return 1
+        ;;
+    esac
+
+    local output
+    output=$(openssl ocsp "${request_args[@]}" "${verify_args[@]}" -no_nonce -url "$ocsp_url" -resp_text 2>&1)
+    [ -n "$issuer_file" ] && rm -f "${issuer_file:?}"
+    [ -n "$request_file" ] && rm -f "${request_file:?}"
+    echo "$output"
+    if [ -n "$issuer_file" ]; then
+        # The status is on the line "<cert_file>: <status>", followed by the
+        # revocation time and reason of a revoked certificate.
+        __jh_revocation_status=$(echo "$output" | awk -v p="$cert_file: " 'index($0, p) == 1 { print substr($0, length(p) + 1) }' | head -1)
+        __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Reason: //p' | head -1)
+    else
         # Without -cert, OpenSSL prints the status only in the response text.
         __jh_revocation_status=$(echo "$output" | sed -n 's/^[[:space:]]*Cert Status: //p' | head -1)
         __jh_revocation_reason=$(echo "$output" | sed -n 's/^[[:space:]]*Revocation Reason: \(.*\) (0x[0-9a-fA-F]*)$/\1/p' | head -1)
+    fi
+    if echo "$output" | grep -q '^Response verify OK'; then
+        __jh_revocation_verified=yes
+    else
+        __jh_revocation_verified=no
+        if [ "${verify_args[0]}" != -noverify ]; then
+            echo "Warning: the signature of the OCSP response could not be verified"
+        fi
     fi
 
     case "$__jh_revocation_status" in
@@ -1037,18 +1174,27 @@ __jh_check_crls_file() {
 
 # Checks the revocation status of a certificate with its OCSP responder. $1 is
 # the certificate file, or a TLS server whose certificate is checked: a host
-# name on port $2 (default 443), or a URL such as https://example.org:8443. An optional first argument "--ocsp-url <URL>" sends the request
-# to that URL instead of the certificate's AIA OCSP URL, or when it has none.
+# name on port $2 (default 443), or a URL such as https://example.org:8443.
+# Options, before the other arguments:
+#   --ocsp-url <URL>  send the request to that URL instead of the certificate's
+#                     AIA OCSP URL, or when it has none.
+#   --trust-store     verify the response with OpenSSL's default trust store,
+#                     with the issuer from the AIA CA Issuers URL as an
+#                     untrusted intermediate, instead of with that issuer as
+#                     the only trust anchor (the default).
+#   --ca-file <file>  verify the response with the PEM certificates in <file>
+#                     as the only trust anchors, also when the certificate has
+#                     no AIA CA Issuers URL.
+#   --no-verify       do not verify the response.
+# Without --trust-store or --ca-file, a certificate with no AIA CA Issuers URL
+# gets its response NOT verified.
 # Returns 0 when good, 2 when revoked, 3 when unknown and 1 on error.
 jh_check_ocsp() {
-    local ocsp_url=""
-    if [ "$1" = --ocsp-url ]; then
-        ocsp_url="$2"
-        shift 2
-    fi
+    __jh_ocsp_options "$@" || return 1
+    shift "$__jh_ocsp_consumed"
     __jh_revocation_cert_file "$1" "$2" || return 1
     local cert_file="$__jh_revocation_cert_file_result"
-    __jh_check_ocsp_file "$cert_file" "$ocsp_url"
+    __jh_check_ocsp_file "$cert_file" "$__jh_ocsp_url" "$__jh_ocsp_trust" "$__jh_ocsp_ca_file"
     local status=$?
     if [ "$cert_file" != "$1" ]; then
         rm -f "${cert_file:?}"
@@ -1072,19 +1218,16 @@ jh_check_crls() {
 # Checks the revocation status of a certificate with both its OCSP responder and
 # its CRLs, then reports whether they agree on the status and, for a revoked
 # certificate, on the revocation time and reason. Takes the same arguments as
-# jh_check_ocsp, including "--ocsp-url <URL>". Returns 0 when they agree, and 1
-# when they do not or when either check fails.
+# jh_check_ocsp, including its options, which apply to the OCSP check only.
+# Returns 0 when they agree, and 1 when they do not or when either check fails.
 jh_check_revocation() {
-    local ocsp_url=""
-    if [ "$1" = --ocsp-url ]; then
-        ocsp_url="$2"
-        shift 2
-    fi
+    __jh_ocsp_options "$@" || return 1
+    shift "$__jh_ocsp_consumed"
     __jh_revocation_cert_file "$1" "$2" || return 1
     local cert_file="$__jh_revocation_cert_file_result"
 
     echo "=== OCSP"
-    __jh_check_ocsp_file "$cert_file" "$ocsp_url"
+    __jh_check_ocsp_file "$cert_file" "$__jh_ocsp_url" "$__jh_ocsp_trust" "$__jh_ocsp_ca_file"
     local ocsp_status="${__jh_revocation_status:-error}"
     local ocsp_time="$__jh_revocation_time"
     local ocsp_reason="$__jh_revocation_reason"
