@@ -161,6 +161,48 @@ jh_copyfullpath() {
     echo "Full path copied to clipboard."
 }
 
+#########################
+# Parallels Windows apps
+#########################
+
+# Opens a file in the Windows ASN.1 Editor through the macOS app Parallels creates for it. Takes a macOS
+# path under the home directory, which Parallels shares with Windows as Z:, or a Windows path as it is.
+jh_asn1_visual() {
+  local p=$1 win app
+  if [ -z "$p" ]; then
+    echo "Usage: jh_asn1_visual <file>" >&2
+    return 2
+  fi
+  case $p in
+    [A-Za-z]:\\*) win=$p ;;
+    *)
+      case $p in /*) ;; *) p=$PWD/$p ;; esac
+      if [ ! -e "$p" ]; then
+        echo "jh_asn1_visual: no such file: $p" >&2
+        return 1
+      fi
+      case $p in
+        "$HOME"/*) ;;
+        *)
+          echo "jh_asn1_visual: $p is outside $HOME, which is the only folder Windows sees, as Z:." >&2
+          return 1
+          ;;
+      esac
+      p=${p#"$HOME"/}
+      win='Z:\'${p//\//\\}
+      ;;
+  esac
+  for app in "$HOME/Applications (Parallels)"/*/"ASN.1 Editor.app"; do
+    [ -d "$app" ] && break
+  done
+  if [ ! -d "$app" ]; then
+    echo "jh_asn1_visual: ASN.1 Editor.app not found under $HOME/Applications (Parallels)." >&2
+    return 1
+  fi
+  echo "Opening $win"
+  open -a "$app" --args "$win"
+}
+
 ###########################
 # iptables/firewall related
 ###########################
