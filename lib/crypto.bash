@@ -478,6 +478,60 @@ jh_crypto_to_file() {
     __jh_process_crypto "save" "$@"
 }
 
+# Usage: jh_asn1_text [asn1parse options...] [files...]
+# Runs `openssl asn1parse -i` on each file, or on standard input when no file is given. The options
+# before the first file are passed to asn1parse. A file that is not PEM is read as DER, unless an
+# -inform option is given. With several files, each one's output comes under a "- Source:" header,
+# indented, as jh_print_crypto shows it.
+jh_asn1_text() {
+  local -a opts=() files=()
+  local valued has_inform=false f rc=0
+  # The options that take a value, read from asn1parse's own help, where a single space separates
+  # the option from its value and several spaces separate it from its description.
+  valued=" $(openssl asn1parse -help 2>&1 | sed -n 's/^ \(-[A-Za-z0-9-]*\) [^ ].*/\1/p' | tr '\n' ' ') "
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --) shift; break ;;
+      -*)
+        [ "$1" = -inform ] && has_inform=true
+        opts+=("$1")
+        case $valued in
+          *" $1 "*)
+            if [ $# -lt 2 ]; then
+              echo "jh_asn1_text: $1 needs a value." >&2
+              return 2
+            fi
+            opts+=("$2")
+            shift
+            ;;
+        esac
+        shift
+        ;;
+      *) break ;;
+    esac
+  done
+  files=("$@")
+
+  if [ ${#files[@]} -eq 0 ]; then
+    openssl asn1parse -i "${opts[@]}"
+    return
+  fi
+  for f in "${files[@]}"; do
+    local -a args=(-i -in "$f")
+    if ! $has_inform && [ -f "$f" ] && ! grep -q -- '-----BEGIN' "$f"; then
+      args+=(-inform DER)
+    fi
+    if [ ${#files[@]} -eq 1 ]; then
+      openssl asn1parse "${args[@]}" "${opts[@]}" || rc=1
+    else
+      echo "- Source: $f"
+      openssl asn1parse "${args[@]}" "${opts[@]}" 2>&1 | sed 's/^/  /'
+      [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+    fi
+  done
+  return $rc
+}
+
 ###########################
 # Older crypto functions, moved from general.bash
 ###########################
