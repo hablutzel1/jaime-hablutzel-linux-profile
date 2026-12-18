@@ -200,7 +200,8 @@ jh_asn1_visual() {
     return 1
   fi
   echo "Opening $win"
-  open -a "$app" --args "$win"
+  # -n: while the app from an earlier call still runs, open would only activate it and drop the argument.
+  open -n -a "$app" --args "$win"
 }
 
 ###########################
